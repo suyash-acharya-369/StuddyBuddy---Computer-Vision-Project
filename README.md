@@ -1,47 +1,57 @@
 # Study Buddy — Computer Vision Project
 
-A lightweight, fast Python focus app for students that combines a webcam hand-gesture video remote, a background phone-distraction guard, a built-in Pomodoro timer, and a clean lecture-board notes extractor—all inside a single OpenCV window.
+A lightweight focus app for students that combines a webcam hand-gesture remote, a background phone-distraction guard, a Pomodoro timer, and a clean lecture-board notes extractor.
 
-## Features
+Available in **two modes**:
+1. **Web App (`streamlit_app.py`)** — access from any browser via a live URL (Streamlit Community Cloud).
+2. **Desktop App (`studdybuddy.py`)** — ultra-fast local OpenCV window with real OS-level YouTube/VLC key controls (`Space`, `Left`, `Right`).
 
-- **Focus & Guide Side Panel**: Live `640×480` webcam feed next to a cached `320×480` panel showing your Pomodoro timer, focused time, XP, strikes, phone guard status, keyboard shortcuts, and live-highlighted gesture guide.
-- **Hand-Gesture Video Remote** *(MediaPipe Hand Landmarker)*: Hold a gesture briefly (with a progress bar and majority-vote smoothing) to control YouTube/VLC hands-free.
-  - **4 fingers (Open Palm)** → Play / Pause (`Space`)
-  - **2 fingers** → Forward (`Right Arrow`)
-  - **3 fingers** → Back (`Left Arrow`)
-  - **0 fingers (Closed Fist)** → Start / Pause Focus Timer
-- **Phone Guard** *(YOLOv11n, background thread)*: Runs asynchronously on CPU so the webcam stays smooth. Shows a `2.0s` amber warning countdown before issuing a strike (`-300 XP`, voice alert via background `pyttsx3` thread). Every 3rd strike saves a `wanted_<timestamp>.png` poster.
-- **Pomodoro Timer**: `25 min` focus / `5 min` break cycle with auto-switch, voice cue, and `+250 XP` bonus per completed round.
-- **Clean Board Notes Extractor**: Samples lecture videos sequentially (`grab()` / `retrieve()`), computes a strip-based temporal median to erase the moving teacher, and skips unchanged consecutive slides.
+---
 
-## Setup
+## Deploy Live URL (Streamlit Community Cloud — Free)
 
-Python **3.9–3.12** recommended.
+1. Go to [share.streamlit.io](https://share.streamlit.io) and sign in with GitHub.
+2. Click **Create app** → select this repo (`suyash-acharya-369/SuddyBuddy---Computer-Vision-Project`), branch `main`, main file **`streamlit_app.py`**.
+3. Click **Deploy** — you'll get a live `https://*.streamlit.app` URL in ~2 minutes!
 
+`hand_landmarker.task` and `yolo11n.pt` download automatically on first run. `packages.txt` and `requirements.txt` are already configured for Streamlit Cloud.
+
+---
+
+## Run Locally
+
+### Option 1: Streamlit Web App
 ```bash
 pip install -r requirements.txt
+streamlit run streamlit_app.py
 ```
 
-*(Linux only: `sudo apt install espeak-ng` for spoken alerts.)*
-
-`hand_landmarker.task` and `yolo11n.pt` are downloaded automatically on first run.
-
-## Usage
-
+### Option 2: Desktop OpenCV App (controls YouTube/VLC directly)
 ```bash
-# Start the webcam focus app
+pip install -r requirements.txt pyautogui pyttsx3
 python studdybuddy.py
+```
+*(Linux only: `sudo apt install espeak-ng` for spoken desktop alerts.)*
 
-# Optional flags
-python studdybuddy.py watch --camera 0 --focus 30 --break-min 5 --no-voice --output outputs
-
-# Extract clean board/slide images from a lecture video
+Extract clean board notes from the CLI:
+```bash
 python studdybuddy.py notes lecture.mp4 --every 60 --samples 25 --output notes_out
 ```
 
-*Tip:* Click your video player (YouTube / VLC) once after launching so `Space` / arrow gestures control playback.
+---
 
-## Keyboard Controls *(while Study Buddy window is focused)*
+## Hand Gestures
+
+| Gesture | Desktop App (`studdybuddy.py`) | Web App (`streamlit_app.py`) |
+|---------|-------------------------------|------------------------------|
+| **4 fingers (Open Palm)** | Play / Pause video (`Space`) | Play / Pause Focus Timer |
+| **2 fingers** | Forward (`Right Arrow`) | +5 min Focus |
+| **3 fingers** | Back (`Left Arrow`) | −5 min Focus |
+| **0 fingers (Fist)** | Start / Pause Focus Timer | Reset Focus Timer |
+
+*(Browsers do not allow websites to send OS keystrokes to other tabs, so the web app controls the built-in Focus Timer instead.)*
+
+## Desktop Keyboard Shortcuts
 
 | Key | Action |
 |-----|--------|

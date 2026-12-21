@@ -1,0 +1,724 @@
+"""Study Buddy — Streamlit Web App (deployable to a live URL).
+
+Run locally:
+    streamlit run streamlit_app.py
+
+Deploy free to a live URL:
+    Push this repo to GitHub -> https://share.streamlit.io -> New app ->
+    select this repo and `streamlit_app.py` -> Deploy.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
+import zipfile
+
+import av
+import cv2
+import numpy as np
+import streamlit as st
+import streamlit.components.v1 as components
+
+import studdybuddy as sb
+
+# Optional WebRTC import so Snapshot mode still works if WebRTC isn't installed
+try:
+    from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, WebRtcMode, webrtc_streamer
+
+    HAS_WEBRTC = True
+except ImportError:
+    HAS_WEBRTC = False
+    VideoProcessorBase = object  # type: ignore[assignment,misc]
+
+RTC_CONFIG = (
+    RTCConfiguration(
+        {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
+    )
+    if HAS_WEBRTC
+    else None
+)
+
+YOLO_LOCK = threading.Lock()
+WEB_ACTIONS = {
+    4: "Play / Pause Timer",
+    2: "+5 min Focus",
+    3: "-5 min Focus",
+    0: "Reset Timer",
+}
+
+st.set_page_config(
+    page_title="Study Buddy — Focus App",
+    page_icon="📚",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+
+# ---------------------------------------------------------------------------
+# Cached models & shared helpers
+# ---------------------------------------------------------------------------
+
+
+@st.cache_resource(show_spinner="Loading Hand Tracking model...")
+def get_hand_model_path() -> str:
+    return str(sb.ensure_file(sb.HAND_URL, sb.HAND_MODEL))
+
+
+@st.cache_resource(show_spinner="Loading Phone Guard model (YOLO11n)...")
+def get_yolo_model():
+    import torch
+    from ultralytics import YOLO
+
+    if not torch.cuda.is_available():
+        torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))
+    model_ref = str(sb.YOLO_MODEL) if sb.YOLO_MODEL.exists() else "yolo11n.pt"
+    return YOLO(model_ref)
+
+
+def build_wanted_poster_bytes(frame_bgr: np.ndarray) -> bytes:
+    """Create a vintage WANTED poster as in-memory PNG bytes for download."""
+    h, w = frame_bgr.shape[:2]
+    target_ratio = 480 / 360
+    if w / h > target_ratio:
+        nw = int(h * target_ratio)
+        x0 = (w - nw) // 2
+        crop = frame_bgr[:, x0 : x0 + nw]
+    else:
+        nh = int(w / target_ratio)
+        y0 = (h - nh) // 2
+        crop = frame_bgr[y0 : y0 + nh, :]
+    photo = cv2.resize(crop, (480, 360), interpolation=cv2.INTER_AREA)
+    poster = cv2.copyMakeBorder(photo, 80, 85, 25, 25, cv2.BORDER_CONSTANT, value=(150, 200, 230))
+    font = cv2.FONT_HERSHEY_TRIPLEX
+    for text, y, scale in (
+        ("WANTED", 58, 2.0),
+        ("For scrolling in study hours", 478, 0.72),
+        ("Reward: one samosa", 510, 0.72),
+    ):
+        tw = cv2.getTextSize(text, font, scale, 2)[0][0]
+        cv2.putText(poster, text, ((530 - tw) // 2, y), font, scale, (25, 45, 85), 2, cv2.LINE_AA)
+    ok, buf = cv2.imencode(".png", poster)
+    return buf.tobytes() if ok else b""
+
+
+def browser_speak(text: str) -> None:
+    """Speak alerts in the user's browser via Web Speech API (works on live URLs)."""
+    safe_text = json.dumps(text)
+    components.html(
+        f"""
+        <script>
+        if ('speechSynthesis' in window) {{
+            window.speechSynthesis.cancel();
+            const u = new SpeechSynthesisUtterance({safe_text});
+            u.rate = 1.02;
+            window.speechSynthesis.speak(u);
+        }}
+        </script>
+        """,
+        height=0,
+    )
+
+
+def detect_phone_once(frame_bgr: np.ndarray, conf: float) -> tuple[int, int, int, int] | None:
+    model = get_yolo_model()
+    with YOLO_LOCK:
+        boxes = model(
+            frame_bgr,
+            classes=[sb.PHONE_CLASS_ID],
+            conf=conf,
+            imgsz=sb.PHONE_IMGSZ,
+            verbose=False,
+        )[0].boxes
+    if len(boxes) > 0:
+        x1, y1, x2, y2 = boxes.xyxy[0].int().tolist()
+        return (x1, y1, x2, y2)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Thread-safe shared session state (used by UI + WebRTC video thread)
+# ---------------------------------------------------------------------------
+
+
+class FocusState:
+    def __init__(self, focus_min: int = 25, break_min: int = 5) -> None:
+        self.lock = threading.Lock()
+        self.focus_total = focus_min * 60.0
+        self.break_total = break_min * 60.0
+        self.phase = "FOCUS"
+        self.time_left = self.focus_total
+        self.running = False
+        self.last_tick = time.monotonic()
+
+        self.focused_sec = 0.0
+        self.xp = 0.0
+        self.strikes = 0
+        self.phone_active = False
+        self.alarm_active = False
+        self.fingers = -1
+        self.status_msg = "Press Start or show an Open Palm (4 fingers) to begin!"
+        self.speech_event_id = 0
+        self.speech_text = ""
+        self.poster_bytes: bytes | None = None
+
+        # Live settings synced from sidebar
+        self.phone_guard = True
+        self.gestures = True
+        self.voice = True
+        self.phone_conf = 0.40
+
+    def configure(self, focus_min: int, break_min: int, phone_guard: bool, gestures: bool, voice: bool, phone_conf: float) -> None:
+        with self.lock:
+            new_focus = max(1, int(focus_min)) * 60.0
+            new_break = max(1, int(break_min)) * 60.0
+            if new_focus != self.focus_total and not self.running and self.phase == "FOCUS":
+                self.time_left = new_focus
+            if new_break != self.break_total and not self.running and self.phase == "BREAK":
+                self.time_left = new_break
+            self.focus_total = new_focus
+            self.break_total = new_break
+            self.phone_guard = phone_guard
+            self.gestures = gestures
+            self.voice = voice
+            self.phone_conf = phone_conf
+            if not phone_guard:
+                self.phone_active = False
+                self.alarm_active = False
+
+    def toggle_running(self) -> None:
+        with self.lock:
+            self.running = not self.running
+            self.last_tick = time.monotonic()
+            self.status_msg = "Focus timer running!" if self.running else "Timer paused."
+
+    def reset_timer(self) -> None:
+        with self.lock:
+            self.running = False
+            self.phase = "FOCUS"
+            self.time_left = self.focus_total
+            self.last_tick = time.monotonic()
+            self.status_msg = "Timer reset to Focus."
+
+    def adjust_minutes(self, delta_min: int) -> None:
+        with self.lock:
+            cap = self.focus_total + 3600.0 if self.phase == "FOCUS" else self.break_total + 1800.0
+            self.time_left = max(60.0, min(cap, self.time_left + delta_min * 60.0))
+            sign = "+" if delta_min > 0 else ""
+            self.status_msg = f"Timer adjusted ({sign}{delta_min} min)."
+
+    def _queue_speech_locked(self, text: str) -> None:
+        self.speech_event_id += 1
+        self.speech_text = text
+
+    def tick(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            dt = min(2.0, max(0.0, now - self.last_tick))
+            self.last_tick = now
+            if not self.running:
+                return
+            self.time_left -= dt
+            if self.phase == "FOCUS" and not self.phone_active:
+                self.focused_sec += dt
+                self.xp += dt * sb.XP_PER_SEC
+            if self.time_left <= 0:
+                if self.phase == "FOCUS":
+                    self.xp += sb.POMODORO_BONUS
+                    self.phase = "BREAK"
+                    self.time_left = self.break_total
+                    self.status_msg = f"Focus complete! +{sb.POMODORO_BONUS} XP. Take a break."
+                    self._queue_speech_locked("Focus session complete. Great job! Take a short break.")
+                else:
+                    self.phase = "FOCUS"
+                    self.time_left = self.focus_total
+                    self.status_msg = "Break over! Back to focus."
+                    self._queue_speech_locked("Break is over. Time to focus.")
+
+    def record_strike(self, frame_bgr: np.ndarray) -> None:
+        with self.lock:
+            self.strikes += 1
+            self.xp = max(0.0, self.xp - sb.STRIKE_PENALTY)
+            roast = sb.ROASTS[min(self.strikes, len(sb.ROASTS)) - 1]
+            self.status_msg = f"Strike #{self.strikes}: {roast}"
+            self._queue_speech_locked(roast)
+            if self.strikes % 3 == 0:
+                poster = build_wanted_poster_bytes(frame_bgr)
+                if poster:
+                    self.poster_bytes = poster
+                    self.status_msg = f"Strike #{self.strikes}! WANTED poster ready below."
+
+    def snapshot(self) -> dict:
+        self.tick()
+        with self.lock:
+            return {
+                "phase": self.phase,
+                "time_left": self.time_left,
+                "running": self.running,
+                "focused_sec": self.focused_sec,
+                "xp": self.xp,
+                "strikes": self.strikes,
+                "phone_active": self.phone_active,
+                "alarm_active": self.alarm_active,
+                "fingers": self.fingers,
+                "status_msg": self.status_msg,
+                "speech_event_id": self.speech_event_id,
+                "speech_text": self.speech_text,
+                "poster_bytes": self.poster_bytes,
+            }
+
+
+# ---------------------------------------------------------------------------
+# WebRTC real-time video processor
+# ---------------------------------------------------------------------------
+
+
+class StudyBuddyProcessor(VideoProcessorBase):
+    """Processes browser webcam frames: MediaPipe every 2nd frame + async YOLO."""
+
+    def __init__(self, state: FocusState, hand_model_path: str) -> None:
+        self.state = state
+        self.hand_model_path = hand_model_path
+        self._hands = None
+        self._hands_failed = False
+
+        # Background phone check slot
+        self._yolo_lock = threading.Lock()
+        self._yolo_busy = False
+        self._last_yolo_submit = 0.0
+        self._latest_box: tuple[int, int, int, int] | None = None
+        self._phone_since: float | None = None
+        self._phone_last = -1e9
+        self._next_roast = 0.0
+        self._alarm_until = 0.0
+
+        # Gesture tracking
+        self._smoother = sb.GestureSmoother()
+        self._gesture = -1
+        self._since = time.monotonic()
+        self._fired = False
+        self._last_hand = None
+        self._last_raw = -1
+        self._last_ts_ms = -1
+        self._frame_no = 0
+        self._status_until = 0.0
+        self._overlay_msg = ""
+
+    def _ensure_hands(self):
+        if self._hands is not None or self._hands_failed:
+            return self._hands
+        try:
+            from mediapipe.tasks import python as mp_python
+            from mediapipe.tasks.python import vision
+
+            self._hands = vision.HandLandmarker.create_from_options(
+                vision.HandLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=self.hand_model_path),
+                    running_mode=vision.RunningMode.VIDEO,
+                    num_hands=1,
+                    min_hand_detection_confidence=0.6,
+                    min_hand_presence_confidence=0.6,
+                    min_tracking_confidence=0.5,
+                )
+            )
+        except Exception as exc:
+            self._hands_failed = True
+            with self.state.lock:
+                self.state.status_msg = f"Hand tracking unavailable: {exc}"
+        return self._hands
+
+    def _run_yolo_async(self, frame_copy: np.ndarray, conf: float) -> None:
+        try:
+            box = detect_phone_once(frame_copy, conf)
+            now = time.monotonic()
+            with self._yolo_lock:
+                self._latest_box = box
+                if box is not None:
+                    if self._phone_since is None or now - self._phone_last > sb.PHONE_GAP_SEC:
+                        self._phone_since = now
+                    self._phone_last = now
+                    if now - self._phone_since >= sb.PHONE_TRIGGER_SEC and now >= self._next_roast:
+                        self._next_roast = now + sb.ROAST_COOLDOWN_SEC
+                        self._alarm_until = now + sb.ALARM_SEC
+                        trigger = True
+                    else:
+                        trigger = False
+                else:
+                    trigger = False
+                    if now - self._phone_last > sb.PHONE_GAP_SEC:
+                        self._phone_since = None
+            if trigger:
+                self.state.record_strike(frame_copy)
+        except Exception:
+            pass
+        finally:
+            with self._yolo_lock:
+                self._yolo_busy = False
+
+    def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+        img = frame.to_ndarray(format="bgr24")
+        img = cv2.resize(img, (sb.CAM_W, sb.CAM_H))
+        img = cv2.flip(img, 1)
+        now = time.monotonic()
+        self._frame_no += 1
+
+        with self.state.lock:
+            phone_guard = self.state.phone_guard
+            gestures_on = self.state.gestures
+            phone_conf = self.state.phone_conf
+
+        # 1) Async YOLO phone check every 0.55s
+        if phone_guard:
+            with self._yolo_lock:
+                can_submit = (not self._yolo_busy) and (now - self._last_yolo_submit >= 0.55)
+                if can_submit:
+                    self._yolo_busy = True
+                    self._last_yolo_submit = now
+                box = self._latest_box
+                phone_since = self._phone_since
+                phone_last = self._phone_last
+                alarm_until = self._alarm_until
+            if can_submit:
+                threading.Thread(target=self._run_yolo_async, args=(img.copy(), phone_conf), daemon=True).start()
+            phone_active = (now - phone_last) <= sb.PHONE_GAP_SEC
+            alarm_active = now < alarm_until
+        else:
+            box, phone_since, phone_active, alarm_active = None, None, False, False
+
+        # 2) MediaPipe hand remote every 2nd frame for smooth speed
+        if gestures_on:
+            hands = self._ensure_hands()
+            if hands is not None and self._frame_no % 2 == 1:
+                import mediapipe as mp
+
+                rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                ts_ms = max(self._last_ts_ms + 1, int(now * 1000))
+                self._last_ts_ms = ts_ms
+                result = hands.detect_for_video(mp_img, ts_ms)
+                if result.hand_landmarks:
+                    self._last_hand = result.hand_landmarks[0]
+                    self._last_raw = sb.count_fingers(self._last_hand)
+                else:
+                    self._last_hand = None
+                    self._last_raw = -1
+            if self._last_hand is not None:
+                sb.draw_hand(img, self._last_hand)
+        else:
+            self._last_hand = None
+            self._last_raw = -1
+
+        fingers = self._smoother.update(-1 if phone_active else self._last_raw)
+        hold_prog = 0.0
+        if fingers != self._gesture:
+            self._gesture, self._since, self._fired = fingers, now, False
+        elif fingers in WEB_ACTIONS and not self._fired:
+            req = 1.0 if fingers == 0 else sb.HOLD_SEC
+            elapsed = now - self._since
+            hold_prog = min(1.0, elapsed / req)
+            if elapsed >= req:
+                if fingers == 4:
+                    self.state.toggle_running()
+                elif fingers == 2:
+                    self.state.adjust_minutes(5)
+                elif fingers == 3:
+                    self.state.adjust_minutes(-5)
+                elif fingers == 0:
+                    self.state.reset_timer()
+                self._overlay_msg = f"Gesture: {WEB_ACTIONS[fingers]}"
+                self._status_until = now + 2.0
+                self._fired = True
+
+        # Sync live detection state back to FocusState
+        with self.state.lock:
+            self.state.phone_active = phone_active
+            self.state.alarm_active = alarm_active
+            self.state.fingers = fingers
+
+        # 3) Minimal clean overlays directly on video frame
+        if alarm_active:
+            if int(now * 5) % 2 == 0:
+                tint = np.full_like(img, (20, 20, 220))
+                cv2.addWeighted(img, 0.78, tint, 0.22, 0, dst=img)
+            if box:
+                x1, y1, x2, y2 = box
+                cv2.rectangle(img, (x1, y1), (x2, y2), sb.RED, 3)
+                cv2.putText(img, "PUT IT DOWN!", (max(10, x1), max(y1 - 10, 42)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.75, sb.RED, 2, cv2.LINE_AA)
+        elif phone_active and box and phone_since is not None:
+            x1, y1, x2, y2 = box
+            wait_left = max(0.0, sb.PHONE_TRIGGER_SEC - (now - phone_since))
+            cv2.rectangle(img, (x1, y1), (x2, y2), sb.AMBER, 2)
+            cv2.putText(img, f"Phone: {wait_left:.1f}s", (max(10, x1), max(y1 - 8, 42)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.65, sb.AMBER, 2, cv2.LINE_AA)
+
+        if hold_prog > 0 and not self._fired and fingers in WEB_ACTIONS:
+            cv2.rectangle(img, (12, sb.CAM_H - 36), (sb.CAM_W - 12, sb.CAM_H - 12), sb.BG_PANEL, -1)
+            bar_w = int((sb.CAM_W - 28) * hold_prog)
+            cv2.rectangle(img, (14, sb.CAM_H - 34), (14 + bar_w, sb.CAM_H - 14), (52, 128, 42), -1)
+            cv2.putText(img, f"Hold: {WEB_ACTIONS[fingers]}", (22, sb.CAM_H - 19),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, sb.TEXT, 1, cv2.LINE_AA)
+        elif now < self._status_until and self._overlay_msg:
+            cv2.rectangle(img, (12, sb.CAM_H - 36), (sb.CAM_W - 12, sb.CAM_H - 12), sb.BG_PANEL, -1)
+            cv2.putText(img, self._overlay_msg, (20, sb.CAM_H - 19),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.52, sb.CYAN, 1, cv2.LINE_AA)
+
+        return av.VideoFrame.from_ndarray(img, format="bgr24")
+
+    def on_ended(self) -> None:
+        if self._hands is not None:
+            try:
+                self._hands.close()
+            except Exception:
+                pass
+            self._hands = None
+
+
+# ---------------------------------------------------------------------------
+# Snapshot fallback (works even if WebRTC is blocked on college Wi-Fi)
+# ---------------------------------------------------------------------------
+
+
+def process_snapshot(image_bytes: bytes, state: FocusState, hand_model_path: str) -> np.ndarray:
+    arr = np.frombuffer(image_bytes, dtype=np.uint8)
+    img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    img = cv2.flip(cv2.resize(img, (sb.CAM_W, sb.CAM_H)), 1)
+
+    with state.lock:
+        phone_guard = state.phone_guard
+        gestures_on = state.gestures
+        phone_conf = state.phone_conf
+
+    phone_found = False
+    if phone_guard:
+        box = detect_phone_once(img, phone_conf)
+        if box is not None:
+            phone_found = True
+            clean_copy = img.copy()
+            x1, y1, x2, y2 = box
+            cv2.rectangle(img, (x1, y1), (x2, y2), sb.RED, 3)
+            cv2.putText(img, "PHONE DETECTED!", (max(10, x1), max(y1 - 10, 42)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.75, sb.RED, 2, cv2.LINE_AA)
+            state.record_strike(clean_copy)
+
+    fingers = -1
+    if gestures_on and not phone_found:
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        hands = vision.HandLandmarker.create_from_options(
+            vision.HandLandmarkerOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=hand_model_path),
+                running_mode=vision.RunningMode.IMAGE,
+                num_hands=1,
+            )
+        )
+        try:
+            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            result = hands.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+            if result.hand_landmarks:
+                hand = result.hand_landmarks[0]
+                sb.draw_hand(img, hand)
+                fingers = sb.count_fingers(hand)
+        finally:
+            hands.close()
+
+    with state.lock:
+        state.phone_active = phone_found
+        state.alarm_active = phone_found
+        state.fingers = fingers
+
+    if fingers in WEB_ACTIONS and not phone_found:
+        if fingers == 4:
+            state.toggle_running()
+        elif fingers == 2:
+            state.adjust_minutes(5)
+        elif fingers == 3:
+            state.adjust_minutes(-5)
+        elif fingers == 0:
+            state.reset_timer()
+
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+
+
+# ---------------------------------------------------------------------------
+# App UI
+# ---------------------------------------------------------------------------
+
+
+if "focus_state" not in st.session_state:
+    st.session_state.focus_state = FocusState()
+if "last_spoken_id" not in st.session_state:
+    st.session_state.last_spoken_id = 0
+if "extracted_pages" not in st.session_state:
+    st.session_state.extracted_pages = []  # list[(filename, png_bytes)]
+
+state: FocusState = st.session_state.focus_state
+
+# ---- Sidebar: Tutorials & Controls ----
+with st.sidebar:
+    st.title("📚 Study Buddy")
+    st.caption("Simple, distraction-free focus app")
+
+    st.subheader("Focus Settings")
+    c1, c2 = st.columns(2)
+    focus_min = c1.number_input("Focus (min)", min_value=1, max_value=120, value=25)
+    break_min = c2.number_input("Break (min)", min_value=1, max_value=30, value=5)
+
+    phone_guard = st.toggle("Phone Guard (YOLO)", value=True)
+    gestures_on = st.toggle("Hand Gestures", value=True)
+    voice_on = st.toggle("Voice Alerts (Browser)", value=True)
+    phone_conf = st.slider("Phone sensitivity", min_value=0.25, max_value=0.75, value=0.40, step=0.05)
+    state.configure(focus_min, break_min, phone_guard, gestures_on, voice_on, phone_conf)
+
+    st.divider()
+    st.subheader("Hand Gesture Guide")
+    st.markdown(
+        """
+- **4 fingers (Open Palm)** → Play / Pause timer
+- **2 fingers** → +5 min
+- **3 fingers** → −5 min
+- **0 fingers (Fist)** → Reset timer *(hold 1.0s)*
+
+*Note:* Browsers block websites from pressing Space/Arrow keys inside YouTube/VLC. Run `python studdybuddy.py` locally if you want OS-level video control.
+"""
+    )
+
+    st.divider()
+    st.subheader("How Phone Guard Works")
+    st.markdown(
+        """
+- **Amber box:** 2.0s grace period to put the phone away
+- **Strike:** −300 XP + voice alert in your browser
+- **Every 3rd strike:** downloadable **WANTED** poster
+- Keep your face & desk well-lit for best accuracy
+"""
+    )
+
+# ---- Main Header & Tabs ----
+st.header("Study Buddy — Live Focus Studio")
+tab_focus, tab_notes = st.tabs(["🎥 Live Focus", "📝 Board Notes Extractor"])
+
+
+@st.fragment(run_every=1.5)
+def render_live_stats(show_controls: bool = False) -> None:
+    snap = state.snapshot()
+    m1, m2, m3, m4 = st.columns(4)
+    phase_tag = "Running" if snap["running"] else "Paused"
+    m1.metric(f"{snap['phase']} ({phase_tag})", sb.fmt_mmss(snap["time_left"]))
+    m2.metric("Focused", sb.fmt_mmss(snap["focused_sec"]))
+    m3.metric("Focus XP", int(snap["xp"]))
+    m4.metric("Phone Strikes", snap["strikes"])
+
+    if snap["alarm_active"]:
+        st.error(snap["status_msg"])
+    elif snap["phone_active"]:
+        st.warning("Phone detected! Put it away within 2 seconds.")
+    else:
+        st.info(snap["status_msg"])
+
+    # Trigger browser voice once per new alert
+    if voice_on and snap["speech_event_id"] > st.session_state.last_spoken_id:
+        st.session_state.last_spoken_id = snap["speech_event_id"]
+        browser_speak(snap["speech_text"])
+
+    if snap["poster_bytes"]:
+        with st.expander("🚨 Latest WANTED Poster (Every 3rd strike)", expanded=False):
+            st.image(snap["poster_bytes"], width=360)
+            st.download_button(
+                "Download WANTED Poster",
+                data=snap["poster_bytes"],
+                file_name=f"wanted_study_buddy_{snap['strikes']}.png",
+                mime="image/png",
+                key=f"dl_poster_{snap['strikes']}",
+            )
+
+
+with tab_focus:
+    b1, b2, b3, b4 = st.columns([1.2, 1, 1, 2.5])
+    if b1.button("Start / Pause", type="primary", use_container_width=True):
+        state.toggle_running()
+    if b2.button("Reset", use_container_width=True):
+        state.reset_timer()
+    if b3.button("+5 min", use_container_width=True):
+        state.adjust_minutes(5)
+
+    mode_options = ["Live Stream (WebRTC)", "Snapshot Check (Fallback)"] if HAS_WEBRTC else ["Snapshot Check (Fallback)"]
+    cam_mode = b4.radio("Camera mode", mode_options, horizontal=True, label_visibility="collapsed")
+
+    if cam_mode == "Live Stream (WebRTC)" and HAS_WEBRTC:
+        hand_path = get_hand_model_path()
+        # Preload YOLO once via cache_resource before stream starts
+        get_yolo_model()
+        ctx = webrtc_streamer(
+            key="study-buddy-webrtc",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTC_CONFIG,
+            video_processor_factory=lambda: StudyBuddyProcessor(state, hand_path),
+            media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
+            async_processing=True,
+        )
+        if not ctx.state.playing:
+            st.caption("Click **START** above and allow webcam access. If your Wi-Fi blocks WebRTC, switch to **Snapshot Check (Fallback)**.")
+    else:
+        photo = st.camera_input("Take a quick check photo (detects phone & hand gesture)")
+        if photo is not None:
+            result_rgb = process_snapshot(photo.getvalue(), state, get_hand_model_path())
+            st.image(result_rgb, caption="Analyzed snapshot", use_container_width=True)
+
+    render_live_stats()
+
+with tab_notes:
+    st.subheader("Extract Clean Board / Slide Images from a Lecture Video")
+    st.caption("Removes the moving teacher/presenter using a fast temporal median and skips unchanged slides.")
+
+    uploaded = st.file_uploader("Upload a lecture video", type=["mp4", "mkv", "mov", "avi", "webm"])
+    n1, n2, n3 = st.columns(3)
+    every_sec = n1.number_input("Seconds per page", min_value=5, max_value=300, value=60)
+    samples = n2.number_input("Samples per page", min_value=5, max_value=60, value=25)
+    keep_dups = n3.checkbox("Keep unchanged slides", value=False)
+
+    if uploaded is not None and st.button("Extract Clean Notes", type="primary"):
+        with st.status("Processing lecture video...", expanded=True) as status:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                vid_path = td_path / uploaded.name
+                vid_path.write_bytes(uploaded.getvalue())
+                out_dir = td_path / "notes_out"
+                try:
+                    saved_paths = sb.notes(
+                        vid_path,
+                        every=int(every_sec),
+                        samples=int(samples),
+                        output_dir=out_dir,
+                        keep_duplicates=keep_dups,
+                    )
+                    st.session_state.extracted_pages = [(p.name, p.read_bytes()) for p in saved_paths]
+                    status.update(label=f"Done! Extracted {len(saved_paths)} clean page(s).", state="complete")
+                except Exception as exc:
+                    status.update(label=f"Failed: {exc}", state="error")
+
+    pages = st.session_state.extracted_pages
+    if pages:
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for name, raw in pages:
+                zf.writestr(name, raw)
+        st.download_button(
+            f"Download All {len(pages)} Page(s) as ZIP",
+            data=zip_buf.getvalue(),
+            file_name="study_buddy_notes.zip",
+            mime="application/zip",
+            type="primary",
+        )
+        cols = st.columns(2)
+        for idx, (name, raw) in enumerate(pages):
+            with cols[idx % 2]:
+                st.image(raw, caption=name, use_container_width=True)
+
