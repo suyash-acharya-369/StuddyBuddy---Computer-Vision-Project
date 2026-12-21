@@ -10,6 +10,7 @@ Deploy free to a live URL:
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -27,7 +28,6 @@ import streamlit.components.v1 as components
 
 import studdybuddy as sb
 
-# Optional WebRTC import so Snapshot mode still works if WebRTC isn't installed
 try:
     from streamlit_webrtc import RTCConfiguration, VideoProcessorBase, WebRtcMode, webrtc_streamer
 
@@ -45,6 +45,10 @@ RTC_CONFIG = (
 )
 
 YOLO_LOCK = threading.Lock()
+WEB_HOLD_SEC = 0.50       # snappy hold time for cloud WebRTC frame rates
+WEB_FIST_HOLD_SEC = 0.75
+YOLO_COOLDOWN_SEC = 0.50  # rest *after* each YOLO run so MediaPipe isn't starved on CPU
+
 WEB_ACTIONS = {
     4: "Play / Pause Timer",
     2: "+5 min Focus",
@@ -125,8 +129,7 @@ def browser_speak(text: str) -> None:
     )
 
 
-def detect_phone_once(frame_bgr: np.ndarray, conf: float) -> tuple[int, int, int, int] | None:
-    model = get_yolo_model()
+def detect_phone_with_model(model, frame_bgr: np.ndarray, conf: float) -> tuple[int, int, int, int] | None:
     with YOLO_LOCK:
         boxes = model(
             frame_bgr,
@@ -139,6 +142,13 @@ def detect_phone_once(frame_bgr: np.ndarray, conf: float) -> tuple[int, int, int
         x1, y1, x2, y2 = boxes.xyxy[0].int().tolist()
         return (x1, y1, x2, y2)
     return None
+
+
+def draw_top_badge(img: np.ndarray, text: str, color: tuple[int, int, int]) -> None:
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    tw = cv2.getTextSize(text, font, 0.5, 1)[0][0]
+    cv2.rectangle(img, (10, 10), (min(img.shape[1] - 10, tw + 28), 34), sb.BG_PANEL, -1)
+    cv2.putText(img, text, (18, 27), font, 0.5, color, 1, cv2.LINE_AA)
 
 
 # ---------------------------------------------------------------------------
@@ -162,6 +172,9 @@ class FocusState:
         self.phone_active = False
         self.alarm_active = False
         self.fingers = -1
+        self.frames_processed = 0
+        self.hand_status = "Waiting for camera frames..."
+        self.hand_error = ""
         self.status_msg = "Press Start or show an Open Palm (4 fingers) to begin!"
         self.speech_event_id = 0
         self.speech_text = ""
@@ -171,9 +184,17 @@ class FocusState:
         self.phone_guard = True
         self.gestures = True
         self.voice = True
-        self.phone_conf = 0.40
+        self.phone_conf = 0.45
 
-    def configure(self, focus_min: int, break_min: int, phone_guard: bool, gestures: bool, voice: bool, phone_conf: float) -> None:
+    def configure(
+        self,
+        focus_min: int,
+        break_min: int,
+        phone_guard: bool,
+        gestures: bool,
+        voice: bool,
+        phone_conf: float,
+    ) -> None:
         with self.lock:
             new_focus = max(1, int(focus_min)) * 60.0
             new_break = max(1, int(break_min)) * 60.0
@@ -266,6 +287,9 @@ class FocusState:
                 "phone_active": self.phone_active,
                 "alarm_active": self.alarm_active,
                 "fingers": self.fingers,
+                "frames_processed": self.frames_processed,
+                "hand_status": self.hand_status,
+                "hand_error": self.hand_error,
                 "status_msg": self.status_msg,
                 "speech_event_id": self.speech_event_id,
                 "speech_text": self.speech_text,
@@ -279,38 +303,42 @@ class FocusState:
 
 
 class StudyBuddyProcessor(VideoProcessorBase):
-    """Processes browser webcam frames: MediaPipe every 2nd frame + async YOLO."""
+    """Processes browser webcam frames: MediaPipe every frame + paced async YOLO."""
 
-    def __init__(self, state: FocusState, hand_model_path: str) -> None:
+    def __init__(self, state: FocusState, hand_model_path: str, yolo_model=None) -> None:
         self.state = state
         self.hand_model_path = hand_model_path
-        self._hands = None
-        self._hands_failed = False
+        self.yolo_model = yolo_model
 
-        # Background phone check slot
+        self._hands_lock = threading.Lock()
+        self._hands = None
+        self._hand_error = ""
+        self._closed = False
+
+        # Background phone check slot (model passed in directly — no cache lookup in thread!)
         self._yolo_lock = threading.Lock()
         self._yolo_busy = False
-        self._last_yolo_submit = 0.0
+        self._last_yolo_done = 0.0
         self._latest_box: tuple[int, int, int, int] | None = None
         self._phone_since: float | None = None
         self._phone_last = -1e9
         self._next_roast = 0.0
         self._alarm_until = 0.0
+        self._yolo_error = ""
 
-        # Gesture tracking
-        self._smoother = sb.GestureSmoother()
+        # Responsive smoother for browser WebRTC frame rates
+        self._smoother = sb.GestureSmoother(window=3, min_votes=2)
         self._gesture = -1
         self._since = time.monotonic()
         self._fired = False
         self._last_hand = None
         self._last_raw = -1
         self._last_ts_ms = -1
-        self._frame_no = 0
         self._status_until = 0.0
         self._overlay_msg = ""
 
     def _ensure_hands(self):
-        if self._hands is not None or self._hands_failed:
+        if self._hands is not None or self._hand_error or self._closed:
             return self._hands
         try:
             from mediapipe.tasks import python as mp_python
@@ -321,23 +349,24 @@ class StudyBuddyProcessor(VideoProcessorBase):
                     base_options=mp_python.BaseOptions(model_asset_path=self.hand_model_path),
                     running_mode=vision.RunningMode.VIDEO,
                     num_hands=1,
-                    min_hand_detection_confidence=0.6,
-                    min_hand_presence_confidence=0.6,
-                    min_tracking_confidence=0.5,
+                    min_hand_detection_confidence=0.45,
+                    min_hand_presence_confidence=0.45,
+                    min_tracking_confidence=0.45,
                 )
             )
         except Exception as exc:
-            self._hands_failed = True
-            with self.state.lock:
-                self.state.status_msg = f"Hand tracking unavailable: {exc}"
+            self._hand_error = f"{type(exc).__name__}: {exc}"[:90]
         return self._hands
 
     def _run_yolo_async(self, frame_copy: np.ndarray, conf: float) -> None:
         try:
-            box = detect_phone_once(frame_copy, conf)
+            if self.yolo_model is None:
+                return
+            box = detect_phone_with_model(self.yolo_model, frame_copy, conf)
             now = time.monotonic()
             with self._yolo_lock:
                 self._latest_box = box
+                self._yolo_error = ""
                 if box is not None:
                     if self._phone_since is None or now - self._phone_last > sb.PHONE_GAP_SEC:
                         self._phone_since = now
@@ -354,71 +383,73 @@ class StudyBuddyProcessor(VideoProcessorBase):
                         self._phone_since = None
             if trigger:
                 self.state.record_strike(frame_copy)
-        except Exception:
-            pass
+        except Exception as exc:
+            with self._yolo_lock:
+                self._yolo_error = f"{type(exc).__name__}: {exc}"[:60]
         finally:
             with self._yolo_lock:
                 self._yolo_busy = False
+                self._last_yolo_done = time.monotonic()
 
     def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
         img = frame.to_ndarray(format="bgr24")
         img = cv2.resize(img, (sb.CAM_W, sb.CAM_H))
         img = cv2.flip(img, 1)
         now = time.monotonic()
-        self._frame_no += 1
 
         with self.state.lock:
             phone_guard = self.state.phone_guard
             gestures_on = self.state.gestures
             phone_conf = self.state.phone_conf
 
-        # 1) Async YOLO phone check every 0.55s
-        if phone_guard:
+        # 1) Async YOLO phone check (rests AFTER finishing so MediaPipe stays responsive on CPU)
+        if phone_guard and self.yolo_model is not None:
             with self._yolo_lock:
-                can_submit = (not self._yolo_busy) and (now - self._last_yolo_submit >= 0.55)
+                can_submit = (not self._yolo_busy) and (now - self._last_yolo_done >= YOLO_COOLDOWN_SEC)
                 if can_submit:
                     self._yolo_busy = True
-                    self._last_yolo_submit = now
                 box = self._latest_box
                 phone_since = self._phone_since
                 phone_last = self._phone_last
                 alarm_until = self._alarm_until
             if can_submit:
-                threading.Thread(target=self._run_yolo_async, args=(img.copy(), phone_conf), daemon=True).start()
+                threading.Thread(
+                    target=self._run_yolo_async, args=(img.copy(), phone_conf), daemon=True
+                ).start()
             phone_active = (now - phone_last) <= sb.PHONE_GAP_SEC
             alarm_active = now < alarm_until
         else:
             box, phone_since, phone_active, alarm_active = None, None, False, False
 
-        # 2) MediaPipe hand remote every 2nd frame for smooth speed
+        # 2) MediaPipe hand tracking on EVERY frame (with visible error reporting)
+        self._last_hand = None
+        self._last_raw = -1
         if gestures_on:
-            hands = self._ensure_hands()
-            if hands is not None and self._frame_no % 2 == 1:
-                import mediapipe as mp
+            with self._hands_lock:
+                hands = self._ensure_hands()
+                if hands is not None and not self._closed:
+                    try:
+                        import mediapipe as mp
 
-                rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-                mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                ts_ms = max(self._last_ts_ms + 1, int(now * 1000))
-                self._last_ts_ms = ts_ms
-                result = hands.detect_for_video(mp_img, ts_ms)
-                if result.hand_landmarks:
-                    self._last_hand = result.hand_landmarks[0]
-                    self._last_raw = sb.count_fingers(self._last_hand)
-                else:
-                    self._last_hand = None
-                    self._last_raw = -1
+                        rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+                        mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                        ts_ms = max(self._last_ts_ms + 1, int(now * 1000))
+                        self._last_ts_ms = ts_ms
+                        result = hands.detect_for_video(mp_img, ts_ms)
+                        if result.hand_landmarks:
+                            self._last_hand = result.hand_landmarks[0]
+                            self._last_raw = sb.count_fingers(self._last_hand)
+                    except Exception as exc:
+                        self._hand_error = f"{type(exc).__name__}: {exc}"[:90]
             if self._last_hand is not None:
                 sb.draw_hand(img, self._last_hand)
-        else:
-            self._last_hand = None
-            self._last_raw = -1
 
         fingers = self._smoother.update(-1 if phone_active else self._last_raw)
         hold_prog = 0.0
         if fingers != self._gesture:
             self._gesture, self._since, self._fired = fingers, now, False
         elif fingers in WEB_ACTIONS and not self._fired:
-            req = 1.0 if fingers == 0 else sb.HOLD_SEC
+            req = WEB_FIST_HOLD_SEC if fingers == 0 else WEB_HOLD_SEC
             elapsed = now - self._since
             hold_prog = min(1.0, elapsed / req)
             if elapsed >= req:
@@ -430,17 +461,34 @@ class StudyBuddyProcessor(VideoProcessorBase):
                     self.state.adjust_minutes(-5)
                 elif fingers == 0:
                     self.state.reset_timer()
-                self._overlay_msg = f"Gesture: {WEB_ACTIONS[fingers]}"
+                self._overlay_msg = f"Triggered: {WEB_ACTIONS[fingers]}"
                 self._status_until = now + 2.0
                 self._fired = True
 
-        # Sync live detection state back to FocusState
+        # Clear human-readable hand status for BOTH video badge and live UI panel
+        if not gestures_on:
+            hand_status, badge_color = "Hand: OFF", sb.MUTED
+        elif self._hand_error:
+            hand_status, badge_color = f"Hand ERR: {self._hand_error[:38]}", sb.RED
+        elif phone_active:
+            hand_status, badge_color = "Hand: paused (phone seen)", sb.AMBER
+        elif self._last_raw >= 0:
+            action = WEB_ACTIONS.get(self._last_raw, "unmapped")
+            hand_status, badge_color = f"Hand: {self._last_raw} ({action})", sb.GREEN
+        else:
+            hand_status, badge_color = "Hand: none detected", sb.TEXT
+
         with self.state.lock:
             self.state.phone_active = phone_active
             self.state.alarm_active = alarm_active
             self.state.fingers = fingers
+            self.state.frames_processed += 1
+            self.state.hand_status = hand_status
+            self.state.hand_error = self._hand_error
 
-        # 3) Minimal clean overlays directly on video frame
+        # 3) Always show compact AI diagnostic badge so user knows frames are processed
+        draw_top_badge(img, f"AI ON | {hand_status}", badge_color)
+
         if alarm_active:
             if int(now * 5) % 2 == 0:
                 tint = np.full_like(img, (20, 20, 220))
@@ -448,13 +496,13 @@ class StudyBuddyProcessor(VideoProcessorBase):
             if box:
                 x1, y1, x2, y2 = box
                 cv2.rectangle(img, (x1, y1), (x2, y2), sb.RED, 3)
-                cv2.putText(img, "PUT IT DOWN!", (max(10, x1), max(y1 - 10, 42)),
+                cv2.putText(img, "PUT IT DOWN!", (max(10, x1), max(y1 - 10, 56)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.75, sb.RED, 2, cv2.LINE_AA)
         elif phone_active and box and phone_since is not None:
             x1, y1, x2, y2 = box
             wait_left = max(0.0, sb.PHONE_TRIGGER_SEC - (now - phone_since))
             cv2.rectangle(img, (x1, y1), (x2, y2), sb.AMBER, 2)
-            cv2.putText(img, f"Phone: {wait_left:.1f}s", (max(10, x1), max(y1 - 8, 42)),
+            cv2.putText(img, f"Phone: {wait_left:.1f}s", (max(10, x1), max(y1 - 8, 56)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.65, sb.AMBER, 2, cv2.LINE_AA)
 
         if hold_prog > 0 and not self._fired and fingers in WEB_ACTIONS:
@@ -471,12 +519,14 @@ class StudyBuddyProcessor(VideoProcessorBase):
         return av.VideoFrame.from_ndarray(img, format="bgr24")
 
     def on_ended(self) -> None:
-        if self._hands is not None:
-            try:
-                self._hands.close()
-            except Exception:
-                pass
-            self._hands = None
+        with self._hands_lock:
+            self._closed = True
+            if self._hands is not None:
+                try:
+                    self._hands.close()
+                except Exception:
+                    pass
+                self._hands = None
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +534,7 @@ class StudyBuddyProcessor(VideoProcessorBase):
 # ---------------------------------------------------------------------------
 
 
-def process_snapshot(image_bytes: bytes, state: FocusState, hand_model_path: str) -> np.ndarray:
+def process_snapshot(image_bytes: bytes, state: FocusState, hand_model_path: str, yolo_model=None) -> np.ndarray:
     arr = np.frombuffer(image_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     img = cv2.flip(cv2.resize(img, (sb.CAM_W, sb.CAM_H)), 1)
@@ -495,44 +545,64 @@ def process_snapshot(image_bytes: bytes, state: FocusState, hand_model_path: str
         phone_conf = state.phone_conf
 
     phone_found = False
-    if phone_guard:
-        box = detect_phone_once(img, phone_conf)
+    if phone_guard and yolo_model is not None:
+        box = detect_phone_with_model(yolo_model, img, phone_conf)
         if box is not None:
             phone_found = True
             clean_copy = img.copy()
             x1, y1, x2, y2 = box
             cv2.rectangle(img, (x1, y1), (x2, y2), sb.RED, 3)
-            cv2.putText(img, "PHONE DETECTED!", (max(10, x1), max(y1 - 10, 42)),
+            cv2.putText(img, "PHONE DETECTED!", (max(10, x1), max(y1 - 10, 56)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.75, sb.RED, 2, cv2.LINE_AA)
             state.record_strike(clean_copy)
 
     fingers = -1
+    hand_error = ""
     if gestures_on and not phone_found:
         import mediapipe as mp
         from mediapipe.tasks import python as mp_python
         from mediapipe.tasks.python import vision
 
-        hands = vision.HandLandmarker.create_from_options(
-            vision.HandLandmarkerOptions(
-                base_options=mp_python.BaseOptions(model_asset_path=hand_model_path),
-                running_mode=vision.RunningMode.IMAGE,
-                num_hands=1,
-            )
-        )
+        hands = None
         try:
-            rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+            hands = vision.HandLandmarker.create_from_options(
+                vision.HandLandmarkerOptions(
+                    base_options=mp_python.BaseOptions(model_asset_path=hand_model_path),
+                    running_mode=vision.RunningMode.IMAGE,
+                    num_hands=1,
+                    min_hand_detection_confidence=0.45,
+                    min_hand_presence_confidence=0.45,
+                )
+            )
+            rgb = np.ascontiguousarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
             result = hands.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
             if result.hand_landmarks:
                 hand = result.hand_landmarks[0]
                 sb.draw_hand(img, hand)
                 fingers = sb.count_fingers(hand)
+        except Exception as exc:
+            hand_error = f"{type(exc).__name__}: {exc}"[:90]
         finally:
-            hands.close()
+            if hands is not None:
+                hands.close()
+
+    if phone_found:
+        badge, col = "Phone detected (gestures paused)", sb.RED
+    elif hand_error:
+        badge, col = f"Hand ERR: {hand_error[:38]}", sb.RED
+    elif fingers >= 0:
+        badge, col = f"Hand: {fingers} ({WEB_ACTIONS.get(fingers, 'unmapped')})", sb.GREEN
+    else:
+        badge, col = "Hand: none detected", sb.AMBER
+    draw_top_badge(img, badge, col)
 
     with state.lock:
         state.phone_active = phone_found
         state.alarm_active = phone_found
         state.fingers = fingers
+        state.frames_processed += 1
+        state.hand_status = badge
+        state.hand_error = hand_error
 
     if fingers in WEB_ACTIONS and not phone_found:
         if fingers == 4:
@@ -556,8 +626,12 @@ if "focus_state" not in st.session_state:
     st.session_state.focus_state = FocusState()
 if "last_spoken_id" not in st.session_state:
     st.session_state.last_spoken_id = 0
+if "last_snapshot_hash" not in st.session_state:
+    st.session_state.last_snapshot_hash = ""
+if "last_snapshot_rgb" not in st.session_state:
+    st.session_state.last_snapshot_rgb = None
 if "extracted_pages" not in st.session_state:
-    st.session_state.extracted_pages = []  # list[(filename, png_bytes)]
+    st.session_state.extracted_pages = []
 
 state: FocusState = st.session_state.focus_state
 
@@ -574,7 +648,7 @@ with st.sidebar:
     phone_guard = st.toggle("Phone Guard (YOLO)", value=True)
     gestures_on = st.toggle("Hand Gestures", value=True)
     voice_on = st.toggle("Voice Alerts (Browser)", value=True)
-    phone_conf = st.slider("Phone sensitivity", min_value=0.25, max_value=0.75, value=0.40, step=0.05)
+    phone_conf = st.slider("Phone sensitivity", min_value=0.25, max_value=0.75, value=0.45, step=0.05)
     state.configure(focus_min, break_min, phone_guard, gestures_on, voice_on, phone_conf)
 
     st.divider()
@@ -584,9 +658,9 @@ with st.sidebar:
 - **4 fingers (Open Palm)** → Play / Pause timer
 - **2 fingers** → +5 min
 - **3 fingers** → −5 min
-- **0 fingers (Fist)** → Reset timer *(hold 1.0s)*
+- **0 fingers (Fist)** → Reset timer *(hold 0.8s)*
 
-*Note:* Browsers block websites from pressing Space/Arrow keys inside YouTube/VLC. Run `python studdybuddy.py` locally if you want OS-level video control.
+*Tip:* Raise your full hand upright in good lighting until **`AI ON | Hand: ...`** turns green at the top-left of the video. Turn **Phone Guard** off briefly if you want to test gestures alone.
 """
     )
 
@@ -597,7 +671,7 @@ with st.sidebar:
 - **Amber box:** 2.0s grace period to put the phone away
 - **Strike:** −300 XP + voice alert in your browser
 - **Every 3rd strike:** downloadable **WANTED** poster
-- Keep your face & desk well-lit for best accuracy
+- *Local desktop app (`studdybuddy.py`)* also controls YouTube/VLC directly.
 """
     )
 
@@ -606,8 +680,8 @@ st.header("Study Buddy — Live Focus Studio")
 tab_focus, tab_notes = st.tabs(["🎥 Live Focus", "📝 Board Notes Extractor"])
 
 
-@st.fragment(run_every=1.5)
-def render_live_stats(show_controls: bool = False) -> None:
+@st.fragment(run_every=1.2)
+def render_live_stats(stream_playing: bool = False) -> None:
     snap = state.snapshot()
     m1, m2, m3, m4 = st.columns(4)
     phase_tag = "Running" if snap["running"] else "Paused"
@@ -616,14 +690,21 @@ def render_live_stats(show_controls: bool = False) -> None:
     m3.metric("Focus XP", int(snap["xp"]))
     m4.metric("Phone Strikes", snap["strikes"])
 
-    if snap["alarm_active"]:
+    if snap["hand_error"]:
+        st.error(f"Hand tracking error: {snap['hand_error']}")
+    elif stream_playing and snap["frames_processed"] == 0:
+        st.warning(
+            "Camera is on, waiting for video frames to reach the AI server... "
+            "If you don't see **`AI ON | Hand: ...`** on the video after a few seconds, "
+            "your network may be blocking WebRTC — switch to **Snapshot Check (Fallback)**."
+        )
+    elif snap["alarm_active"]:
         st.error(snap["status_msg"])
     elif snap["phone_active"]:
-        st.warning("Phone detected! Put it away within 2 seconds.")
+        st.warning("Phone detected! Put it away within 2 seconds (gestures paused).")
     else:
-        st.info(snap["status_msg"])
+        st.info(f"{snap['status_msg']}  •  {snap['hand_status']}")
 
-    # Trigger browser voice once per new alert
     if voice_on and snap["speech_event_id"] > st.session_state.last_spoken_id:
         st.session_state.last_spoken_id = snap["speech_event_id"]
         browser_speak(snap["speech_text"])
@@ -652,27 +733,38 @@ with tab_focus:
     mode_options = ["Live Stream (WebRTC)", "Snapshot Check (Fallback)"] if HAS_WEBRTC else ["Snapshot Check (Fallback)"]
     cam_mode = b4.radio("Camera mode", mode_options, horizontal=True, label_visibility="collapsed")
 
+    is_playing = False
     if cam_mode == "Live Stream (WebRTC)" and HAS_WEBRTC:
         hand_path = get_hand_model_path()
-        # Preload YOLO once via cache_resource before stream starts
-        get_yolo_model()
+        yolo_model = get_yolo_model()
         ctx = webrtc_streamer(
             key="study-buddy-webrtc",
             mode=WebRtcMode.SENDRECV,
             rtc_configuration=RTC_CONFIG,
-            video_processor_factory=lambda: StudyBuddyProcessor(state, hand_path),
+            video_processor_factory=lambda: StudyBuddyProcessor(state, hand_path, yolo_model),
             media_stream_constraints={"video": {"width": 640, "height": 480}, "audio": False},
             async_processing=True,
         )
-        if not ctx.state.playing:
-            st.caption("Click **START** above and allow webcam access. If your Wi-Fi blocks WebRTC, switch to **Snapshot Check (Fallback)**.")
+        is_playing = bool(ctx.state.playing)
+        if not is_playing:
+            st.caption(
+                "Click **START** above and allow webcam access. "
+                "When active, you'll see **`AI ON | Hand: ...`** in the top-left corner of the video."
+            )
     else:
         photo = st.camera_input("Take a quick check photo (detects phone & hand gesture)")
         if photo is not None:
-            result_rgb = process_snapshot(photo.getvalue(), state, get_hand_model_path())
-            st.image(result_rgb, caption="Analyzed snapshot", use_container_width=True)
+            raw_bytes = photo.getvalue()
+            img_hash = hashlib.md5(raw_bytes).hexdigest()
+            if img_hash != st.session_state.last_snapshot_hash:
+                st.session_state.last_snapshot_hash = img_hash
+                st.session_state.last_snapshot_rgb = process_snapshot(
+                    raw_bytes, state, get_hand_model_path(), get_yolo_model()
+                )
+        if st.session_state.last_snapshot_rgb is not None:
+            st.image(st.session_state.last_snapshot_rgb, caption="Analyzed snapshot", use_container_width=True)
 
-    render_live_stats()
+    render_live_stats(stream_playing=is_playing)
 
 with tab_notes:
     st.subheader("Extract Clean Board / Slide Images from a Lecture Video")
@@ -721,4 +813,3 @@ with tab_notes:
         for idx, (name, raw) in enumerate(pages):
             with cols[idx % 2]:
                 st.image(raw, caption=name, use_container_width=True)
-
