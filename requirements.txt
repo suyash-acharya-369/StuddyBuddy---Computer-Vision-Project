@@ -1,0 +1,6 @@
+opencv-python
+numpy
+mediapipe
+ultralytics
+pyautogui
+pyttsx3

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.part
+
+# Auto-downloaded model weights
+*.task
+*.pt
+
+# Generated outputs
+wanted_*.png
+notes_*.png
+notes_out/
+outputs/
+study_buddy_data.json
